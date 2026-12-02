@@ -1,0 +1,55 @@
+name: Conferir a P2 no Power BI Desktop
+on:
+  push:
+    branches: [p2/verificar-powerbi-desktop]
+permissions:
+  contents: read
+jobs:
+  abrir-modelo:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Abrir o modelo no Power BI Desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'P2'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Expand-Archive p2/P2_INE_PowerBI_Claudio_2321070.zip $dir
+          $modelo = Get-Item "$dir/*.pbit"
+          $instalador = Join-Path $dir 'PBIDesktopSetup_x64.exe'
+          $url = 'https://download.microsoft.com/download/8/8/0/880BCA75-79DD-466A-927D-1ABF1F5454B0/PBIDesktopSetup_x64.exe'
+          curl.exe -fsSL --retry 2 $url -o $instalador
+          if ($LASTEXITCODE -ne 0) {throw 'Falha ao obter o instalador oficial.'}
+          $assinatura = Get-AuthenticodeSignature $instalador
+          if ($assinatura.Status -ne 'Valid' -or $assinatura.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {throw 'A assinatura do instalador não foi confirmada.'}
+          $rc = (Start-Process $instalador -ArgumentList '-quiet','-norestart','ACCEPT_EULA=1','LANGUAGE=pt-BR','ENABLECXP=0' -Wait -PassThru).ExitCode
+          if ($rc -notin 0,3010) {throw "O instalador terminou com código $rc."}
+          $executavel = Join-Path $env:ProgramFiles 'Microsoft Power BI Desktop/bin/PBIDesktop.exe'
+          Write-Host "Power BI Desktop $((Get-Item $executavel).VersionInfo.ProductVersion)"
+          Start-Process $executavel -ArgumentList ('"'+$modelo.FullName+'"')
+          $fim = (Get-Date).AddMinutes(3)
+          do {
+            Start-Sleep 5
+            $visivel = Get-Process PBIDesktop -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
+          } until ($visivel -or (Get-Date) -ge $fim)
+          if (-not $visivel) { throw 'A janela do Power BI Desktop não ficou disponível.' }
+          $visivel | Select-Object ProcessName,SessionId,MainWindowTitle | Format-Table
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $tela = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "Tela da sessão: $($tela.Width) x $($tela.Height)"
+          Start-Sleep 15
+          $imagem = [Drawing.Bitmap]::new($tela.Width,$tela.Height)
+          $grafico = [Drawing.Graphics]::FromImage($imagem)
+          try {
+            $grafico.CopyFromScreen($tela.Location,[Drawing.Point]::Empty,$tela.Size)
+            $imagem.Save("$dir/abertura.png",[Drawing.Imaging.ImageFormat]::Png)
+          } finally { $grafico.Dispose(); $imagem.Dispose() }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janela-powerbi-desktop
+          path: ${{ runner.temp }}/P2/abertura.png
+          retention-days: 2
