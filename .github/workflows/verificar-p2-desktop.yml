@@ -2,54 +2,79 @@ name: Conferir a P2 no Power BI Desktop
 on:
   push:
     branches: [p2/verificar-powerbi-desktop]
+    paths:
+      - '.github/workflows/verificar-p2-desktop.yml'
+      - 'p2/verificacao-windows/**'
+      - 'p2/P2_INE_PowerBI_Claudio_2321070.zip'
 permissions:
-  contents: read
+  contents: write
 jobs:
-  abrir-modelo:
+  conferir:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          persist-credentials: false
-      - name: Abrir o modelo no Power BI Desktop
+          python-version: '3.12'
+      - name: Instalar ferramentas de leitura da janela e do modelo
+        run: python -m pip --disable-pip-version-check -q install pillow pywin32 pywinauto playwright psutil
+      - name: Preparar o modelo e o Power BI Desktop oficial
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $dir = Join-Path $env:RUNNER_TEMP 'P2'
-          New-Item -ItemType Directory -Path $dir | Out-Null
+          $out = Join-Path $dir 'resultado'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          "P2_RESULTADOS=$out" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           Expand-Archive p2/P2_INE_PowerBI_Claudio_2321070.zip $dir
           $modelo = Get-Item "$dir/*.pbit"
-          $instalador = Join-Path $dir 'PBIDesktopSetup_x64.exe'
-          $url = 'https://download.microsoft.com/download/8/8/0/880BCA75-79DD-466A-927D-1ABF1F5454B0/PBIDesktopSetup_x64.exe'
-          curl.exe -fsSL --retry 2 $url -o $instalador
-          if ($LASTEXITCODE -ne 0) {throw 'Falha ao obter o instalador oficial.'}
-          $assinatura = Get-AuthenticodeSignature $instalador
-          if ($assinatura.Status -ne 'Valid' -or $assinatura.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {throw 'A assinatura do instalador não foi confirmada.'}
-          $rc = (Start-Process $instalador -ArgumentList '-quiet','-norestart','ACCEPT_EULA=1','LANGUAGE=pt-BR','ENABLECXP=0' -Wait -PassThru).ExitCode
-          if ($rc -notin 0,3010) {throw "O instalador terminou com código $rc."}
-          $executavel = Join-Path $env:ProgramFiles 'Microsoft Power BI Desktop/bin/PBIDesktop.exe'
-          Write-Host "Power BI Desktop $((Get-Item $executavel).VersionInfo.ProductVersion)"
-          Start-Process $executavel -ArgumentList ('"'+$modelo.FullName+'"')
-          $fim = (Get-Date).AddMinutes(3)
-          do {
-            Start-Sleep 5
-            $visivel = Get-Process PBIDesktop -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
-          } until ($visivel -or (Get-Date) -ge $fim)
-          if (-not $visivel) { throw 'A janela do Power BI Desktop não ficou disponível.' }
-          $visivel | Select-Object ProcessName,SessionId,MainWindowTitle | Format-Table
-          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          $tela = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-          Write-Host "Tela da sessão: $($tela.Width) x $($tela.Height)"
-          Start-Sleep 15
-          $imagem = [Drawing.Bitmap]::new($tela.Width,$tela.Height)
-          $grafico = [Drawing.Graphics]::FromImage($imagem)
-          try {
-            $grafico.CopyFromScreen($tela.Location,[Drawing.Point]::Empty,$tela.Size)
-            $imagem.Save("$dir/abertura.png",[Drawing.Imaging.ImageFormat]::Png)
-          } finally { $grafico.Dispose(); $imagem.Dispose() }
-      - uses: actions/upload-artifact@v4
+          $setup = Join-Path $dir 'PBIDesktopSetup_x64.exe'
+          $url = 'https://download.microsoft.com/download/8/8/0/880BCA75-79DD-466A-927D-1ABF1F5454B0/PBIDesktopSetup-2026-11_x64.exe'
+          curl.exe -fsSL --retry 2 --max-time 240 $url -o $setup
+          if ($LASTEXITCODE -ne 0) {throw 'O instalador oficial não foi baixado.'}
+          $assinatura = Get-AuthenticodeSignature $setup
+          if ($assinatura.Status -ne 'Valid' -or $assinatura.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {throw 'Assinatura do instalador não confirmada.'}
+          $rc = (Start-Process $setup -ArgumentList '-quiet','-norestart','ACCEPT_EULA=1','LANGUAGE=pt-BR','ENABLECXP=0' -Wait -PassThru).ExitCode
+          if ($rc -notin 0,3010) {throw "O instalador retornou $rc."}
+          $exe = Join-Path $env:ProgramFiles 'Microsoft Power BI Desktop/bin/PBIDesktop.exe'
+          "P2_EXECUTAVEL=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "P2_MODELO=$($modelo.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Output "Power BI Desktop $((Get-Item $exe).VersionInfo.ProductVersion)"
+      - name: Abrir as quatro páginas e capturar a janela do Desktop
+        id: capturas
+        shell: pwsh
+        run: python -u p2/verificacao-windows/capturar.py "$env:P2_EXECUTAVEL" "$env:P2_MODELO"
+      - name: Conferir os resultados por DAX no modelo carregado
+        if: ${{ !cancelled() && steps.capturas.outcome != 'skipped' }}
+        shell: pwsh
+        run: python -u p2/verificacao-windows/verificar.py
+      - name: Guardar a evidência da execução para revisão
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
         with:
-          name: janela-powerbi-desktop
-          path: ${{ runner.temp }}/P2/abertura.png
+          name: P2-Desktop
+          path: ${{ runner.temp }}/P2/resultado/
           retention-days: 2
+          if-no-files-found: ignore
+      - name: Disponibilizar as capturas e o modelo conferido na branch de revisão
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $destino = 'p2/capturas-desktop'
+          New-Item -ItemType Directory -Path $destino -Force | Out-Null
+          foreach ($nome in ('A.png','C.png','I.png','K.png','conferencia-dax.json')) {
+            Copy-Item -LiteralPath (Join-Path $env:P2_RESULTADOS $nome) -Destination $destino
+          }
+          $pbix = Join-Path $env:P2_RESULTADOS 'P2_INE_Claudio_2321070.pbix'
+          if (Test-Path $pbix) { Copy-Item $pbix 'p2/' }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- p2/capturas-desktop
+          if (Test-Path $pbix) { git add -- p2/P2_INE_Claudio_2321070.pbix }
+          git diff --staged --quiet
+          if ($LASTEXITCODE -eq 0) {exit 0}
+          git commit -m "Registra os resultados e as capturas do Power BI Desktop"
+          if ($LASTEXITCODE -ne 0) {throw 'Falha ao registrar as evidências.'}
+          git push origin HEAD:p2/verificar-powerbi-desktop
